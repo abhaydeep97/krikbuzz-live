@@ -1,0 +1,64 @@
+# Render Blueprint for FREE Tier Deployment (₹0)
+# Single instance ensures no duplicate match simulator without requiring paid Redis.
+services:
+  - type: web
+    name: krikbuzz-live-backend
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      - key: APP_NAME
+        value: Krikbuzz Live
+      - key: ENVIRONMENT
+        value: production
+      - key: DEBUG
+        value: "false"
+      # Paste your free Neon PostgreSQL connection string in Render Dashboard (NEVER commit it)
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_ENABLED
+        value: "false"
+      # Generate with: python -c "import secrets; print(secrets.token_urlsafe(48))"
+      - key: JWT_SECRET_KEY
+        sync: false
+      - key: JWT_ALGORITHM
+        value: HS256
+      - key: JWT_EXPIRE_MINUTES
+        value: "1440"
+      # Set to your exact Vercel URL, e.g. https://krikbuzz-live.vercel.app
+      - key: CORS_ORIGINS
+        sync: false
+      - key: SIMULATOR_ENABLED
+        value: "true"
+      - key: SIMULATOR_MATCH_ID
+        value: demo
+      - key: SIMULATOR_BALL_INTERVAL_SECONDS
+        value: "2.8"
+      - key: AI_PROVIDER
+        value: gemini
+      # Paste your Gemini API key in Render Dashboard
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: AI_MODEL
+        value: gemini-flash-lite-latest
+      - key: AI_TIMEOUT_SECONDS
+        value: "8.0"
+      - key: AI_MAX_RETRIES
+        value: "2"
+      - key: AI_MAX_CONCURRENCY
+        value: "4"
+      - key: AI_MODERATION_FAIL_CLOSED
+        value: "true"
+      # Admin seed credentials (run manually via Render Shell if available, or locally against Neon URL)
+      - key: ADMIN_SEED_EMAIL
+        sync: false
+      - key: ADMIN_SEED_PASSWORD
+        sync: false
+      - key: ADMIN_SEED_NAME
+        value: Krikbuzz Admin
