@@ -8,6 +8,7 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.main import create_app
 from app.models import Base
+from app.services.ai_service import _ai_rate_limiter
 
 
 @pytest.fixture(autouse=True)
@@ -16,7 +17,9 @@ def _isolate_ai_provider_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AI_PROVIDER", "mock")
     monkeypatch.setenv("GEMINI_API_KEY", "")
     get_settings.cache_clear()
+    _ai_rate_limiter.reset()
     yield
+    _ai_rate_limiter.reset()
     get_settings.cache_clear()
 
 

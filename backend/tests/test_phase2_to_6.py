@@ -465,3 +465,104 @@ def test_normalize_async_database_url_for_neon_and_sqlite() -> None:
     neon_no_q, neon_no_q_args = normalize_async_database_url("postgresql+asyncpg://u:p@ep-abc.neon.tech/neondb")
     assert neon_no_q.startswith("postgresql+asyncpg://")
     assert neon_no_q_args == {"ssl": True}
+
+
+async def test_gemini_rate_limiter_priority_and_cooldown(monkeypatch) -> None:
+    from app.core.config import get_settings
+    from app.services import ai_service
+
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-fake-key-not-real")
+    monkeypatch.setenv("AI_MAX_CALLS_PER_MINUTE", "4")
+    monkeypatch.setenv("AI_COMMENTARY_MAX_CALLS_PER_MINUTE", "2")
+    monkeypatch.setenv("AI_COMMENTARY_MIN_INTERVAL_SECONDS", "30")
+    monkeypatch.setenv("AI_RATE_LIMIT_COOLDOWN_SECONDS", "60")
+    monkeypatch.setenv("AI_COMMENTARY_ENABLED", "true")
+    monkeypatch.setenv("AI_MODERATION_FAIL_CLOSED", "true")
+    get_settings.cache_clear()
+    ai_service._ai_rate_limiter.reset()
+
+    # 1. First low-priority commentary call allowed; immediate 2nd blocked by min interval
+    ok1, r1 = await ai_service._ai_rate_limiter.try_acquire("low")
+    ok2, r2 = await ai_service._ai_rate_limiter.try_acquire("low")
+    assert (ok1, r1) == (True, "ok")
+    assert (ok2, r2) == (False, "commentary_interval")
+
+    # 2. High-priority moderation / Ask AI still gets reserved slots
+    h1, _ = await ai_service._ai_rate_limiter.try_acquire("high")
+    h2, _ = await ai_service._ai_rate_limiter.try_acquire("high")
+    assert h1 is True and h2 is True
+
+    # 3. Triggering cooldown after HTTP 429 blocks both priorities immediately
+    await ai_service._ai_rate_limiter.trigger_cooldown("120")
+    assert ai_service._ai_rate_limiter.is_in_cooldown() is True
+    assert (await ai_service._ai_rate_limiter.try_acquire("low")) == (False, "cooldown")
+    assert (await ai_service._ai_rate_limiter.try_acquire("high")) == (False, "cooldown")
+
+    # 4. Commentary falls back cleanly during cooldown without hitting network
+    comm, src = await ai_service.generate_ball_commentary(
+        {
+            "display_over": "1.2",
+            "bowler_name": "Deepak",
+            "striker_name": "Rohan",
+            "batter_runs": 4,
+            "extra_type": "none",
+            "total_runs": 4,
+            "is_wicket": False,
+            "wicket_type": None,
+        }
+    )
+    assert src == "fallback" and "FOUR" in comm
+
+    # 5. Fail-closed moderation preserved during cooldown (while obvious abuse still blocked)
+    blocked, _ = await ai_service.moderate_chat_message("you are an idiot")
+    assert blocked is False
+    try:
+        await ai_service.moderate_chat_message("nice shot!")
+        raise AssertionError("Expected ModerationUnavailableError during cooldown when fail-closed")
+    except ai_service.ModerationUnavailableError:
+        pass
+
+    # 6. Disabling commentary stops low-priority calls while high-priority stays allowed
+    ai_service._ai_rate_limiter.reset()
+    monkeypatch.setenv("AI_COMMENTARY_ENABLED", "false")
+    get_settings.cache_clear()
+    assert (await ai_service._ai_rate_limiter.try_acquire("low")) == (False, "commentary_disabled")
+    assert (await ai_service._ai_rate_limiter.try_acquire("high")) == (True, "ok")
+
+
+async def test_http_429_triggers_shared_cooldown_without_retry_storm(monkeypatch) -> None:
+    import httpx
+    from app.core.config import get_settings
+    from app.services import ai_service
+
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-fake-key-not-real")
+    monkeypatch.setenv("AI_MAX_RETRIES", "2")
+    monkeypatch.setenv("AI_RATE_LIMIT_COOLDOWN_SECONDS", "60")
+    get_settings.cache_clear()
+    ai_service._ai_rate_limiter.reset()
+
+    calls = 0
+
+    async def _fake_post(self, url, **kwargs):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(429, headers={"Retry-After": "90"}, json={"error": "quota"})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+
+    # First call hits 429 once -> immediately triggers cooldown (no retry storm)
+    res1 = await ai_service._call_gemini_json(
+        system_prompt="s", user_prompt="u", priority="high"
+    )
+    assert res1 is None
+    assert calls == 1
+    assert ai_service._ai_rate_limiter.is_in_cooldown() is True
+
+    # Second call short-circuits cleanly without making any HTTP request
+    res2 = await ai_service._call_gemini_json(
+        system_prompt="s", user_prompt="u", priority="high"
+    )
+    assert res2 is None
+    assert calls == 1

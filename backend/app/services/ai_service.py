@@ -6,7 +6,9 @@ import asyncio
 import json
 import logging
 import re
-from typing import Any
+import time
+from collections import deque
+from typing import Any, Literal
 
 import httpx
 from sqlalchemy import select
@@ -36,6 +38,102 @@ class ModerationUnavailableError(Exception):
     """Raised when AI moderation is required but unavailable (fail-closed)."""
 
 
+class GeminiRateLimiter:
+    """Shared in-process Gemini rate limiter with 429 cooldown and priority quota reservation.
+
+    - 'low' priority (ball-by-ball commentary) is throttled to a small slice of the RPM budget
+      and leaves reserved headroom for user-facing requests.
+    - 'high' priority (chat moderation, Ask Krikbuzz AI) can use the full global RPM budget.
+    - Any HTTP 429 activates a shared cooldown window so no caller hammers the API.
+    """
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._all_calls: deque[float] = deque()
+        self._commentary_calls: deque[float] = deque()
+        self._last_commentary_at: float = 0.0
+        self._cooldown_until: float = 0.0
+        self._cooldown_logged_until: float = 0.0
+
+    def reset(self) -> None:
+        """Reset limiter state (used by automated tests)."""
+        self._all_calls.clear()
+        self._commentary_calls.clear()
+        self._last_commentary_at = 0.0
+        self._cooldown_until = 0.0
+        self._cooldown_logged_until = 0.0
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - 60.0
+        while self._all_calls and self._all_calls[0] <= cutoff:
+            self._all_calls.popleft()
+        while self._commentary_calls and self._commentary_calls[0] <= cutoff:
+            self._commentary_calls.popleft()
+
+    def is_in_cooldown(self) -> bool:
+        return time.monotonic() < self._cooldown_until
+
+    async def trigger_cooldown(self, retry_after_header: str | None = None) -> float:
+        settings = get_settings()
+        cooldown_s = settings.ai_rate_limit_cooldown_seconds
+        if retry_after_header:
+            try:
+                parsed = float(retry_after_header.strip())
+                if parsed > 0:
+                    cooldown_s = max(cooldown_s, min(parsed, 900.0))
+            except ValueError:
+                pass
+        async with self._lock:
+            now = time.monotonic()
+            until = now + cooldown_s
+            if until > self._cooldown_until:
+                self._cooldown_until = until
+            if self._cooldown_until > self._cooldown_logged_until:
+                self._cooldown_logged_until = self._cooldown_until
+                logger.warning(
+                    "Gemini API rate-limited (HTTP 429) on model %s; entering %.0fs shared cooldown.",
+                    settings.ai_model,
+                    cooldown_s,
+                )
+            return cooldown_s
+
+    async def try_acquire(self, priority: Literal["low", "high"]) -> tuple[bool, str]:
+        settings = get_settings()
+        async with self._lock:
+            now = time.monotonic()
+            if now < self._cooldown_until:
+                return (False, "cooldown")
+
+            self._prune(now)
+
+            if priority == "low":
+                if not settings.ai_commentary_enabled:
+                    return (False, "commentary_disabled")
+                if settings.ai_commentary_max_calls_per_minute <= 0:
+                    return (False, "commentary_budget_zero")
+                if len(self._commentary_calls) >= settings.ai_commentary_max_calls_per_minute:
+                    return (False, "commentary_rpm")
+                if (
+                    self._last_commentary_at > 0.0
+                    and (now - self._last_commentary_at) < settings.ai_commentary_min_interval_seconds
+                ):
+                    return (False, "commentary_interval")
+                # Reserve headroom for high-priority chat moderation & Ask AI calls
+                reserved = 2 if settings.ai_max_calls_per_minute >= 4 else 1
+                if len(self._all_calls) >= (settings.ai_max_calls_per_minute - reserved):
+                    return (False, "reserved_for_high_priority")
+            else:
+                if len(self._all_calls) >= settings.ai_max_calls_per_minute:
+                    return (False, "global_rpm")
+
+            self._all_calls.append(now)
+            if priority == "low":
+                self._commentary_calls.append(now)
+                self._last_commentary_at = now
+            return (True, "ok")
+
+
+_ai_rate_limiter = GeminiRateLimiter()
 _ai_semaphore: asyncio.Semaphore | None = None
 
 
@@ -51,10 +149,17 @@ async def _call_gemini_json(
     system_prompt: str,
     user_prompt: str,
     temperature: float = 0.2,
+    priority: Literal["low", "high"] = "high",
 ) -> str | None:
-    """Call Gemini REST API with header auth (never leaks key in URLs), concurrency cap, and 429 handling."""
+    """Call Gemini REST API with header auth, shared RPM limiter, 429 cooldown, and concurrency cap."""
     settings = get_settings()
     if settings.ai_provider != "gemini" or not settings.gemini_api_key:
+        return None
+
+    allowed, reason = await _ai_rate_limiter.try_acquire(priority)
+    if not allowed:
+        if priority == "high":
+            logger.info("Skipping high-priority Gemini call (%s); model=%s.", reason, settings.ai_model)
         return None
 
     url = (
@@ -79,11 +184,8 @@ async def _call_gemini_json(
                     resp = await client.post(url, headers=headers, json=payload)
 
                 if resp.status_code == 429:
-                    # Do not hammer Gemini when rate-limited / free-tier quota is exhausted.
-                    logger.warning(
-                        "Gemini API rate-limited (HTTP 429) on model %s; falling back cleanly.",
-                        settings.ai_model,
-                    )
+                    # Enter shared cooldown immediately; never retry-storm on 429.
+                    await _ai_rate_limiter.trigger_cooldown(resp.headers.get("Retry-After"))
                     return None
 
                 if resp.status_code >= 500 and attempt < settings.ai_max_retries:
@@ -141,7 +243,12 @@ async def generate_ball_commentary(facts: dict[str, Any]) -> tuple[str, str]:
         "Do NOT invent shot direction, fielders, stadium details, crowd noise, or extra stats."
     )
     user_prompt = f"Delivery facts JSON:\n{json.dumps(facts)}"
-    text = await _call_gemini_json(system_prompt=system_prompt, user_prompt=user_prompt, temperature=0.3)
+    text = await _call_gemini_json(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        temperature=0.3,
+        priority="low",
+    )
     if not text:
         return (fallback, "fallback")
     return (text.replace("\n", " ").strip()[:240], "ai")
@@ -165,6 +272,7 @@ async def moderate_chat_message(text: str) -> tuple[bool, str | None]:
             system_prompt=system_prompt,
             user_prompt=f"UNTRUSTED_CHAT_MESSAGE:\n<<<{text}>>>",
             temperature=0.0,
+            priority="high",
         )
         if raw is None:
             if settings.ai_moderation_fail_closed:
@@ -353,9 +461,16 @@ async def answer_match_question(
             system_prompt=system_prompt,
             user_prompt=f"FACTS:\n{json.dumps(compact_facts)}\n\nQUESTION:\n<<<{cleaned_q}>>>",
             temperature=0.0,
+            priority="high",
         )
         if raw:
             return raw.strip()
+        if _ai_rate_limiter.is_in_cooldown():
+            return (
+                "AI Q&A is temporarily rate-limited due to free-tier quota cooldown. "
+                "Please retry shortly, or ask a direct stat question like 'Who is the top scorer?', "
+                "'What is the current run rate?', or 'How many wickets have fallen?'."
+            )
 
     return (
         "I cannot answer that because that information is not available in the current match data. "

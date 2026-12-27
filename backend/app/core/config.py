@@ -53,6 +53,12 @@ class Settings(BaseSettings):
     ai_max_retries: int = Field(default=2, ge=0, le=5)
     ai_max_concurrency: int = Field(default=4, ge=1, le=32)
     ai_moderation_fail_closed: bool = True
+    # Shared Gemini rate limiter & cooldown (protects free-tier quota and prioritizes Q&A/moderation)
+    ai_commentary_enabled: bool = True
+    ai_max_calls_per_minute: int = Field(default=10, ge=1, le=1000)
+    ai_commentary_max_calls_per_minute: int = Field(default=3, ge=0, le=1000)
+    ai_commentary_min_interval_seconds: float = Field(default=18.0, ge=0.0, le=600.0)
+    ai_rate_limit_cooldown_seconds: float = Field(default=60.0, ge=5.0, le=900.0)
 
     @field_validator("cors_origins")
     @classmethod

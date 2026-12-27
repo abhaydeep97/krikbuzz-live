@@ -409,15 +409,20 @@ class MatchSimulatorRunner:
 
     async def _process_commentary_job(self, facts: dict[str, Any]) -> None:
         settings = get_settings()
-        # Only call external AI when Gemini key is configured; otherwise keep crisp deterministic fallback
-        if settings.ai_provider != "gemini" or not settings.gemini_api_key:
+        # Only attempt AI commentary when enabled and Gemini key is configured;
+        # the factual fallback line was already committed & broadcast with the ball.
+        if (
+            not settings.ai_commentary_enabled
+            or settings.ai_provider != "gemini"
+            or not settings.gemini_api_key
+        ):
             return
         try:
             text, source = await generate_ball_commentary(facts)
             async with AsyncSessionLocal() as session:
                 ball = await session.get(Ball, facts["ball_id"])
                 job = await session.get(CommentaryJob, facts["job_id"])
-                if ball:
+                if ball and source == "ai":
                     ball.commentary = text
                     ball.commentary_source = source
                 if job:
@@ -425,16 +430,19 @@ class MatchSimulatorRunner:
                     job.attempts += 1
                     job.completed_at = utcnow()
                 await session.commit()
-            await ws_manager.broadcast(
-                facts["match_id"],
-                {
-                    "type": "commentary_update",
-                    "match_id": facts["match_id"],
-                    "seq": facts["seq"],
-                    "commentary": text,
-                    "commentary_source": source,
-                },
-            )
+            # Only broadcast an update when AI actually produced new commentary;
+            # fallback commentary was already delivered with the initial ball event.
+            if source == "ai":
+                await ws_manager.broadcast(
+                    facts["match_id"],
+                    {
+                        "type": "commentary_update",
+                        "match_id": facts["match_id"],
+                        "seq": facts["seq"],
+                        "commentary": text,
+                        "commentary_source": source,
+                    },
+                )
         except Exception as exc:
             logger.warning("Commentary job failed for seq %s: %s", facts.get("seq"), exc)
 
